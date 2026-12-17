@@ -1,17 +1,18 @@
-
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 type Message struct {
-	MsgID  string
-	ChatID string
-	Seq    int64
-	Status string
-	Sealed []byte
+	MsgID     string
+	ChatID    string
+	Seq       int64
+	Status    string
+	Sealed    []byte
 	Direction string
 }
 
@@ -630,13 +631,382 @@ func checkAffected(result sql.Result) error {
 }
 
 func GetNextSeq(db *sql.DB, chatID string) (int64, error) {
-    var seq int64
+	var seq int64
 
-    err := db.QueryRow(`
+	err := db.QueryRow(`
         SELECT COALESCE(MAX(seq), 0) + 1
         FROM msgs
         WHERE chat_id = ?
     `, chatID).Scan(&seq)
 
-    return seq, err
+	return seq, err
+}
+
+// RatchetStore persists opaque, encrypted ratchet records. Cryptography and
+// libsignal serialization belong to ratchet. The caller must serialize access
+// to this store, including the entire WithTx callback.
+type RatchetStore struct {
+	db    *sql.DB
+	tx    *sql.Tx
+	owned bool
+}
+
+type ratchetExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type RatchetLocalIdentity struct {
+	Registration    int64
+	IdentityWrapped []byte
+}
+
+type RatchetBundle struct {
+	PreKeyID       uint32
+	SignedPreKeyID uint32
+	Data           []byte
+}
+
+// NewRatchetStore initializes the schema without taking ownership of database.
+func NewRatchetStore(ctx context.Context, database *sql.DB) (*RatchetStore, error) {
+	if database == nil {
+		return nil, errors.New("ratchet database is nil")
+	}
+	s := &RatchetStore{db: database}
+	if err := s.createSchema(ctx); err != nil {
+		return nil, fmt.Errorf("create ratchet schema: %w", err)
+	}
+	return s, nil
+}
+
+// NewEphemeralRatchetStore creates an owned, in-memory database for experiments
+// and tests. Close releases its connection and all stored records.
+func NewEphemeralRatchetStore(ctx context.Context) (*RatchetStore, error) {
+	database, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, err
+	}
+	database.SetMaxOpenConns(1)
+	s, err := NewRatchetStore(ctx, database)
+	if err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	s.owned = true
+	return s, nil
+}
+
+// Close closes only databases created by NewEphemeralRatchetStore.
+func (s *RatchetStore) Close() error {
+	if s.owned {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *RatchetStore) executor() ratchetExecutor {
+	if s.tx != nil {
+		return s.tx
+	}
+	return s.db
+}
+
+// WithTx routes every store operation and the callback's writes through the
+// same transaction. An error, cancellation or panic rolls back all writes.
+// The callback must not commit or roll back tx itself.
+func (s *RatchetStore) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.tx != nil {
+		return errors.New("ratchet transaction is already active")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin ratchet transaction: %w", err)
+	}
+	s.tx = tx
+	defer func() {
+		s.tx = nil
+		_ = tx.Rollback()
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit ratchet transaction: %w", err)
+	}
+	return nil
+}
+
+func (s *RatchetStore) createSchema(ctx context.Context) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS ratchet_meta (
+			id INTEGER PRIMARY KEY CHECK(id = 1),
+			registration INTEGER NOT NULL,
+			identity_wrapped BLOB NOT NULL,
+			next_prekey_id INTEGER NOT NULL,
+			next_signed_prekey_id INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS ratchet_sessions (
+			address TEXT PRIMARY KEY,
+			record_wrapped BLOB NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS ratchet_identities (
+			address TEXT PRIMARY KEY,
+			key_wrapped BLOB NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS ratchet_prekeys (
+			key_id INTEGER PRIMARY KEY,
+			record_wrapped BLOB NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS ratchet_signed_prekeys (
+			key_id INTEGER PRIMARY KEY,
+			record_wrapped BLOB NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS ratchet_bundles (
+			remote TEXT PRIMARY KEY,
+			opk_id INTEGER NOT NULL UNIQUE,
+			spk_id INTEGER NOT NULL,
+			data BLOB NOT NULL
+		)`,
+	}
+	for _, statement := range statements {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadLocalIdentity returns nil when no local identity has been stored yet.
+func (s *RatchetStore) LoadLocalIdentity(ctx context.Context) (*RatchetLocalIdentity, error) {
+	var local RatchetLocalIdentity
+	err := s.executor().QueryRowContext(ctx, `SELECT registration, identity_wrapped FROM ratchet_meta WHERE id = 1`).Scan(&local.Registration, &local.IdentityWrapped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &local, nil
+}
+
+func (s *RatchetStore) SaveLocalIdentity(ctx context.Context, registration uint32, wrapped []byte, nextPreKeyID, nextSignedPreKeyID uint64) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_meta
+		(id, registration, identity_wrapped, next_prekey_id, next_signed_prekey_id)
+		VALUES (1, ?, ?, ?, ?)`, registration, wrapped, nextPreKeyID, nextSignedPreKeyID)
+	return err
+}
+
+func (s *RatchetStore) CountRecords(ctx context.Context) (int, error) {
+	var count int
+	err := s.executor().QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM ratchet_sessions) +
+		(SELECT COUNT(*) FROM ratchet_identities) +
+		(SELECT COUNT(*) FROM ratchet_prekeys) +
+		(SELECT COUNT(*) FROM ratchet_signed_prekeys)`).Scan(&count)
+	return count, err
+}
+
+func (s *RatchetStore) CountSignedPreKeys(ctx context.Context) (int, error) {
+	var count int
+	err := s.executor().QueryRowContext(ctx, `SELECT COUNT(*) FROM ratchet_signed_prekeys`).Scan(&count)
+	return count, err
+}
+
+func (s *RatchetStore) SaveIdentity(ctx context.Context, address string, wrapped []byte) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_identities(address, key_wrapped)
+		VALUES (?, ?) ON CONFLICT(address) DO UPDATE SET key_wrapped = excluded.key_wrapped`, address, wrapped)
+	return err
+}
+
+func (s *RatchetStore) LoadIdentity(ctx context.Context, address string) ([]byte, bool, error) {
+	return s.loadOptionalRecord(ctx, `SELECT key_wrapped FROM ratchet_identities WHERE address = ?`, address)
+}
+
+func (s *RatchetStore) DeleteIdentity(ctx context.Context, address string) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_identities WHERE address = ?`, address)
+	return err
+}
+
+func (s *RatchetStore) LoadSession(ctx context.Context, address string) ([]byte, bool, error) {
+	return s.loadOptionalRecord(ctx, `SELECT record_wrapped FROM ratchet_sessions WHERE address = ?`, address)
+}
+
+func (s *RatchetStore) SaveSession(ctx context.Context, address string, wrapped []byte) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_sessions(address, record_wrapped)
+		VALUES (?, ?) ON CONFLICT(address) DO UPDATE SET record_wrapped = excluded.record_wrapped`, address, wrapped)
+	return err
+}
+
+func (s *RatchetStore) ContainsSession(ctx context.Context, address string) (bool, error) {
+	return s.containsRecord(ctx, `SELECT 1 FROM ratchet_sessions WHERE address = ?`, address)
+}
+
+func (s *RatchetStore) DeleteSession(ctx context.Context, address string) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_sessions WHERE address = ?`, address)
+	return err
+}
+
+func (s *RatchetStore) DeleteAllSessions(ctx context.Context) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_sessions`)
+	return err
+}
+
+func (s *RatchetStore) LoadPreKey(ctx context.Context, id uint32) ([]byte, error) {
+	var wrapped []byte
+	err := s.executor().QueryRowContext(ctx, `SELECT record_wrapped FROM ratchet_prekeys WHERE key_id = ?`, id).Scan(&wrapped)
+	return wrapped, err
+}
+
+func (s *RatchetStore) SavePreKey(ctx context.Context, id uint32, wrapped []byte) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_prekeys(key_id, record_wrapped)
+		VALUES (?, ?) ON CONFLICT(key_id) DO UPDATE SET record_wrapped = excluded.record_wrapped`, id, wrapped)
+	return err
+}
+
+func (s *RatchetStore) ContainsPreKey(ctx context.Context, id uint32) (bool, error) {
+	return s.containsRecord(ctx, `SELECT 1 FROM ratchet_prekeys WHERE key_id = ?`, id)
+}
+
+func (s *RatchetStore) RemovePreKey(ctx context.Context, id uint32) error {
+	if _, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_prekeys WHERE key_id = ?`, id); err != nil {
+		return err
+	}
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_bundles WHERE opk_id = ?`, id)
+	return err
+}
+
+func (s *RatchetStore) LoadSignedPreKey(ctx context.Context, id uint32) ([]byte, error) {
+	var wrapped []byte
+	err := s.executor().QueryRowContext(ctx, `SELECT record_wrapped FROM ratchet_signed_prekeys WHERE key_id = ?`, id).Scan(&wrapped)
+	return wrapped, err
+}
+
+func (s *RatchetStore) SignedPreKeyIDs(ctx context.Context) ([]uint32, error) {
+	rows, err := s.executor().QueryContext(ctx, `SELECT key_id FROM ratchet_signed_prekeys ORDER BY key_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uint32
+	for rows.Next() {
+		var id uint32
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, rows.Close()
+}
+
+func (s *RatchetStore) SaveSignedPreKey(ctx context.Context, id uint32, wrapped []byte) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_signed_prekeys(key_id, record_wrapped)
+		VALUES (?, ?) ON CONFLICT(key_id) DO UPDATE SET record_wrapped = excluded.record_wrapped`, id, wrapped)
+	return err
+}
+
+func (s *RatchetStore) ContainsSignedPreKey(ctx context.Context, id uint32) (bool, error) {
+	return s.containsRecord(ctx, `SELECT 1 FROM ratchet_signed_prekeys WHERE key_id = ?`, id)
+}
+
+func (s *RatchetStore) RemoveSignedPreKey(ctx context.Context, id uint32) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_signed_prekeys WHERE key_id = ?`, id)
+	return err
+}
+
+func (s *RatchetStore) LoadBundle(ctx context.Context, remote string) (*RatchetBundle, error) {
+	var bundle RatchetBundle
+	err := s.executor().QueryRowContext(ctx, `SELECT opk_id, spk_id, data FROM ratchet_bundles WHERE remote = ?`, remote).Scan(&bundle.PreKeyID, &bundle.SignedPreKeyID, &bundle.Data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &bundle, nil
+}
+
+func (s *RatchetStore) SaveBundle(ctx context.Context, remote string, bundle RatchetBundle) error {
+	_, err := s.executor().ExecContext(ctx, `INSERT INTO ratchet_bundles(remote, opk_id, spk_id, data) VALUES (?, ?, ?, ?)`, remote, bundle.PreKeyID, bundle.SignedPreKeyID, bundle.Data)
+	return err
+}
+
+func (s *RatchetStore) DeleteBundle(ctx context.Context, remote string) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_bundles WHERE remote = ?`, remote)
+	return err
+}
+
+func (s *RatchetStore) DeleteBundlesForSignedPreKey(ctx context.Context, id uint32) error {
+	_, err := s.executor().ExecContext(ctx, `DELETE FROM ratchet_bundles WHERE spk_id = ?`, id)
+	return err
+}
+
+func (s *RatchetStore) AvailablePreKeyID(ctx context.Context) (uint32, error) {
+	var id uint32
+	err := s.executor().QueryRowContext(ctx, `SELECT p.key_id FROM ratchet_prekeys p
+		LEFT JOIN ratchet_bundles b ON b.opk_id = p.key_id
+		WHERE b.opk_id IS NULL ORDER BY p.key_id LIMIT 1`).Scan(&id)
+	return id, err
+}
+
+func (s *RatchetStore) CountAvailablePreKeys(ctx context.Context) (int, error) {
+	var count int
+	err := s.executor().QueryRowContext(ctx, `SELECT COUNT(*) FROM ratchet_prekeys p
+		LEFT JOIN ratchet_bundles b ON b.opk_id = p.key_id WHERE b.opk_id IS NULL`).Scan(&count)
+	return count, err
+}
+
+func (s *RatchetStore) NextPreKeyID(ctx context.Context) (uint32, error) {
+	var id uint32
+	err := s.executor().QueryRowContext(ctx, `SELECT next_prekey_id FROM ratchet_meta WHERE id = 1`).Scan(&id)
+	return id, err
+}
+
+func (s *RatchetStore) SetNextPreKeyID(ctx context.Context, id uint64) error {
+	_, err := s.executor().ExecContext(ctx, `UPDATE ratchet_meta SET next_prekey_id = ? WHERE id = 1`, id)
+	return err
+}
+
+func (s *RatchetStore) LatestSignedPreKeyID(ctx context.Context) (uint32, error) {
+	var id uint32
+	err := s.executor().QueryRowContext(ctx, `SELECT COALESCE(MAX(key_id), 0) FROM ratchet_signed_prekeys`).Scan(&id)
+	return id, err
+}
+
+func (s *RatchetStore) NextSignedPreKeyID(ctx context.Context) (uint32, error) {
+	var id uint32
+	err := s.executor().QueryRowContext(ctx, `SELECT next_signed_prekey_id FROM ratchet_meta WHERE id = 1`).Scan(&id)
+	return id, err
+}
+
+func (s *RatchetStore) SetNextSignedPreKeyID(ctx context.Context, id uint64) error {
+	_, err := s.executor().ExecContext(ctx, `UPDATE ratchet_meta SET next_signed_prekey_id = ? WHERE id = 1`, id)
+	return err
+}
+
+func (s *RatchetStore) loadOptionalRecord(ctx context.Context, query string, args ...any) ([]byte, bool, error) {
+	var wrapped []byte
+	err := s.executor().QueryRowContext(ctx, query, args...).Scan(&wrapped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	return wrapped, err == nil, err
+}
+
+func (s *RatchetStore) containsRecord(ctx context.Context, query string, args ...any) (bool, error) {
+	var one int
+	err := s.executor().QueryRowContext(ctx, query, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }

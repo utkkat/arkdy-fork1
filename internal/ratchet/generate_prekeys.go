@@ -2,121 +2,112 @@ package ratchet
 
 import (
 	"context"
-	"encoding/base64"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 
-	"go.mau.fi/libsignal/ecc"
-	"go.mau.fi/libsignal/keys/identity"
-	"go.mau.fi/libsignal/keys/prekey"
-	"go.mau.fi/libsignal/util/optional"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/structpb"
+	"go.mau.fi/libsignal/state/record"
+	"go.mau.fi/libsignal/util/keyhelper"
 )
 
-func (e *Engine) Bundle(ctx context.Context, remote string) ([]byte, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if bundle, ok := e.bundles[remote]; ok {
-		return bytesCopy(bundle), nil
-	}
-	opk := e.store.prekeys[e.nextPreKey]
-	if opk == nil {
-		return nil, fmt.Errorf("local prekey pool exhausted; restart the client")
-	}
-	spk := e.store.signed[1]
-	sig := spk.Signature()
-	data, err := structpb.NewStruct(map[string]any{
-		"registration": e.store.registration, "opk_id": opk.ID().Value, "spk_id": spk.ID(),
-		"ik":        base64.StdEncoding.EncodeToString(e.store.ik.PublicKey().Serialize()),
-		"opk":       base64.StdEncoding.EncodeToString(opk.KeyPair().PublicKey().Serialize()),
-		"spk":       base64.StdEncoding.EncodeToString(spk.KeyPair().PublicKey().Serialize()),
-		"signature": base64.StdEncoding.EncodeToString(sig[:]),
-	})
+func (e *Engine) ensurePreKeyPool(ctx context.Context, minimumAvailable int) error {
+	available, err := e.store.records.CountAvailablePreKeys(ctx)
 	if err != nil {
-		return nil, err
-	}
-	encoded, err := proto.Marshal(data)
-	if err != nil {
-		return nil, err
-	}
-	e.bundles[remote] = encoded
-	e.nextPreKey++
-	return bytesCopy(encoded), nil
-}
-
-func bytesCopy(value []byte) []byte { return append([]byte(nil), value...) }
-
-func (e *Engine) Establish(ctx context.Context, remote string, encoded []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := ctx.Err(); err != nil {
 		return err
 	}
-	builder, address := e.builder(remote)
-	if _, ok := e.store.sessions[address.String()]; ok {
+	if available >= minimumAvailable {
 		return nil
 	}
-	bundle, err := decodeBundle(encoded)
+
+	nextID, err := e.store.records.NextPreKeyID(ctx)
 	if err != nil {
 		return err
 	}
-	return builder.ProcessBundle(ctx, bundle)
+	if nextID == 0 || uint64(nextID)+initialPreKeyCount > math.MaxUint32 {
+		return errors.New("one-time prekey ID space exhausted")
+	}
+	lastID := nextID + initialPreKeyCount - 1
+	keys, err := keyhelper.GeneratePreKeys(int(nextID), int(lastID), e.store.serializer.PreKeyRecord)
+	if err != nil {
+		return fmt.Errorf("replenish one-time prekeys: %w", err)
+	}
+	for _, key := range keys {
+		if err := e.store.StorePreKey(ctx, key.ID().Value, key); err != nil {
+			return err
+		}
+	}
+	return e.store.records.SetNextPreKeyID(ctx, uint64(lastID)+1)
 }
 
-func decodeBundle(encoded []byte) (*prekey.Bundle, error) {
-	var data structpb.Struct
-	if err := proto.Unmarshal(encoded, &data); err != nil {
-		return nil, fmt.Errorf("decode prekey bundle: %w", err)
-	}
-	number := func(name string) (uint32, error) {
-		field := data.Fields[name]
-		if field == nil {
-			return 0, fmt.Errorf("missing bundle field %s", name)
-		}
-		n, ok := field.Kind.(*structpb.Value_NumberValue)
-		if !ok || math.IsNaN(n.NumberValue) || n.NumberValue < 0 || n.NumberValue > math.MaxUint32 || math.Trunc(n.NumberValue) != n.NumberValue {
-			return 0, fmt.Errorf("invalid bundle number %s", name)
-		}
-		return uint32(n.NumberValue), nil
-	}
-	binaryField := func(name string, length int) ([]byte, error) {
-		raw, err := base64.StdEncoding.DecodeString(data.Fields[name].GetStringValue())
-		if err != nil || len(raw) != length {
-			return nil, fmt.Errorf("invalid bundle field %s", name)
-		}
-		return raw, nil
-	}
-	registration, err := number("registration")
+func (e *Engine) latestSignedPreKey(ctx context.Context) (*record.SignedPreKey, error) {
+	id, err := e.store.records.LatestSignedPreKeyID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	opkID, err := number("opk_id")
-	if err != nil {
-		return nil, err
+	if id == 0 {
+		return nil, errors.New("no signed prekey is available")
 	}
-	spkID, err := number("spk_id")
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]ecc.ECPublicKeyable, 0, 3)
-	for _, name := range []string{"ik", "opk", "spk"} {
-		raw, err := binaryField(name, 33)
+	return e.store.LoadSignedPreKey(ctx, id)
+}
+
+// RotateSignedPreKey creates a new signed prekey and keeps older records so
+// peers holding a recently published bundle can still complete X3DH.
+// Pruning old signed prekeys should be a separate retention-policy operation.
+func (e *Engine) RotateSignedPreKey(ctx context.Context) (uint32, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var newID uint32
+	err := e.withTx(ctx, func(_ *sql.Tx) error {
+		id, err := e.store.records.NextSignedPreKeyID(ctx)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		key, err := ecc.DecodePoint(raw, 0)
+		newID = id
+		if newID == 0 || newID == math.MaxUint32 {
+			return errors.New("signed prekey ID space exhausted")
+		}
+		key, err := keyhelper.GenerateSignedPreKey(e.store.ik, newID, e.store.serializer.SignedPreKeyRecord)
 		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", name, err)
+			return fmt.Errorf("generate signed prekey: %w", err)
 		}
-		keys = append(keys, key)
-	}
-	signature, err := binaryField("signature", 64)
+		if err := e.store.StoreSignedPreKey(ctx, newID, key); err != nil {
+			return err
+		}
+		return e.store.records.SetNextSignedPreKeyID(ctx, uint64(newID)+1)
+	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	return prekey.NewBundle(registration, 1, optional.NewOptionalUint32(opkID), spkID, keys[1], keys[2], [64]byte(signature), identity.NewKey(keys[0])), nil
+	return newID, nil
+}
+
+// PruneSignedPreKeysBefore removes expired signed prekeys except the newest.
+// cutoff must use the timestamp unit returned by libsignal's SignedPreKey.Timestamp.
+// Call this only after the publication/handshake retention window has elapsed.
+func (e *Engine) PruneSignedPreKeysBefore(ctx context.Context, cutoff int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.withTx(ctx, func(_ *sql.Tx) error {
+		latest, err := e.latestSignedPreKey(ctx)
+		if err != nil {
+			return err
+		}
+		keys, err := e.store.LoadSignedPreKeys(ctx)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if key.ID() == latest.ID() || key.Timestamp() >= cutoff {
+				continue
+			}
+			if err := e.store.records.DeleteBundlesForSignedPreKey(ctx, key.ID()); err != nil {
+				return err
+			}
+			if err := e.store.RemoveSignedPreKey(ctx, key.ID()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

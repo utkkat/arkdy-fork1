@@ -15,12 +15,17 @@ func CreateMsgsDB() (*sql.DB, error) {
         CREATE TABLE IF NOT EXISTS msgs (
             msg_id TEXT NOT NULL,
             chat_id TEXT NOT NULL,
+
             seq INTEGER NOT NULL,
+
             status TEXT NOT NULL,
             direction TEXT NOT NULL,
-            sealed BLOB NOT NULL DEFAULT 0,
-            
-            UNIQUE(chat_id, msg_id)
+
+            enc BLOB NOT NULL,
+            sealed BLOB NOT NULL,
+
+            UNIQUE(chat_id, msg_id),
+            UNIQUE(chat_id, seq)
         );
     `)
 
